@@ -1,6 +1,11 @@
 import os
 import json
+import re
 from datasets import load_dataset
+
+
+def _normalize_question(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip())
 
 
 def process_samples(split_dataset):
@@ -23,6 +28,30 @@ def process_samples(split_dataset):
     return processed_samples
 
 
+def deduplicate_and_split(dataset, train_size: int = 6000, test_size: int = 500):
+    """
+    Deduplicate items by normalized source question (ignoring choice permutations)
+    before splitting into disjoint train and test sets.
+    """
+    needed = train_size + test_size
+    seen_questions = set()
+    unique_items = []
+    for item in dataset:
+        key = _normalize_question(item.get("question", ""))
+        if not key or key in seen_questions:
+            continue
+        seen_questions.add(key)
+        unique_items.append(item)
+        if len(unique_items) >= needed:
+            break
+    if len(unique_items) < needed:
+        raise ValueError(
+            f"Expected at least {needed} unique Imbue questions, found {len(unique_items)}"
+        )
+    processed = process_samples(unique_items)
+    return processed[:train_size], processed[train_size:needed]
+
+
 def save_jsonl(data, filepath: str):
     """
     Save the list of dictionaries to a JSONL file.
@@ -34,19 +63,14 @@ def save_jsonl(data, filepath: str):
 
 
 def main():
-    # Load the first 6500 instances from the train split of the imbue/code-comprehension dataset from Hugging Face.
-    print("Loading the imbue/code-comprehension train split (first 6500 instances)...")
-    dataset = load_dataset("imbue/code-comprehension", split="train[:6500]")
+    print("Loading the imbue/code-comprehension train split...")
+    dataset = load_dataset("imbue/code-comprehension", split="train")
 
     output_dir = "data/imbue"
     os.makedirs(output_dir, exist_ok=True)
 
-    print("Processing imbue dataset...")
-    samples = process_samples(dataset)
-
-    # Use the first 6000 examples for training and the remaining 500 for testing.
-    train_samples = samples[:6000]
-    test_samples = samples[6000:]
+    print("Deduplicating by source question and splitting imbue dataset...")
+    train_samples, test_samples = deduplicate_and_split(dataset, train_size=6000, test_size=500)
     train_output_path = os.path.join(output_dir, "train_imbue.jsonl")
     test_output_path = os.path.join(output_dir, "test_imbue.jsonl")
 

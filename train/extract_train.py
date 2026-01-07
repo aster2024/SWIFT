@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import math
 import argparse
 import warnings
 import os
@@ -20,7 +21,7 @@ from utils import *
 
 def dpo_loss(r_pos, r_neg):
     """
-    DPO loss using logsigmoid for numerical stability.
+    Pairwise logistic loss on scalar rewards. The CLI retains the legacy name dpo.
     L_DPO(θ) = -log(sigmoid(r₊ - r₋))
     """
     return -F.logsigmoid(r_pos - r_neg).mean()
@@ -63,7 +64,10 @@ class InMemoryRewardDataset(Dataset):
         for i, summary_sample in enumerate(summary_data):
             detailed_sample = detailed_data[i]
             labels = summary_sample.get("correctness", [])
-            for j in range(min(len(labels), len(detailed_sample.get("detailed_paths", [])))):
+            paths = detailed_sample.get("detailed_paths", [])
+            if len(labels) != len(paths):
+                raise ValueError(f"Sample {i}: label count ({len(labels)}) != candidate count ({len(paths)})")
+            for j in range(len(labels)):
                 self.index_pairs.append((i, j))
 
     def __len__(self):
@@ -92,10 +96,12 @@ class DPORewardDataset(Dataset):
         for i, summary_sample in enumerate(summary_data):
             detailed_sample = detailed_data[i]
             labels = summary_sample.get("correctness", [])
+            paths = detailed_sample.get("detailed_paths", [])
+            if len(labels) != len(paths):
+                raise ValueError(f"Sample {i}: label count ({len(labels)}) != candidate count ({len(paths)})")
             pos_indices = []
             neg_indices = []
-            num_candidates = min(len(labels), len(detailed_sample.get("detailed_paths", [])))
-            for j in range(num_candidates):
+            for j in range(len(labels)):
                 if labels[j]:
                     pos_indices.append(j)
                 else:
@@ -135,11 +141,9 @@ class MultiCandidateRewardDataset(Dataset):
             detailed_sample = detailed_data[i]
             labels = summary_sample.get("correctness", [])
             num_paths = len(detailed_sample.get("detailed_paths", []))
-            num_valid_candidates = 0
-            for j in range(min(len(labels), num_paths)):
-                if j < len(labels) and j < len(detailed_sample.get("detailed_paths", [])):
-                    num_valid_candidates += 1
-            if num_valid_candidates >= 2:
+            if len(labels) != num_paths:
+                raise ValueError(f"Sample {i}: label count ({len(labels)}) != candidate count ({num_paths})")
+            if num_paths >= 2:
                 self.valid_sample_indices.append(i)
 
     def __len__(self):
@@ -229,12 +233,14 @@ def get_collate_fn_memory_efficient(params):
                 prompt = raw_sample.get("prompt", "")
                 raw_paths = raw_sample.get("steps", [])
                 correctness = raw_sample.get("correctness", [])
+                if len(correctness) != len(raw_paths):
+                    raise ValueError("Label count does not match the candidate count")
                 for j, reasoning_steps in enumerate(raw_paths):
                     batched_prompts.append(prompt)
                     batched_reasoning.append(reasoning_steps)
                     candidate_meta.append((raw_sample, correctness, j))
             except Exception as e:
-                continue
+                raise RuntimeError("Failed to extract training features") from e
         if len(batched_prompts) == 0:
             return None
 
@@ -248,6 +254,8 @@ def get_collate_fn_memory_efficient(params):
                 batched_prompts, batched_reasoning, instruction, separator, layers, tokenizer, model_lm, apply_norm, to_cpu=False
             )
 
+        if len(candidate_meta) != len(detailed_info_list):
+            raise ValueError("Feature count does not match the candidate count")
         sample_dict = {}
         for meta, detailed_info in zip(candidate_meta, detailed_info_list):
             raw_sample, correctness, cand_index = meta
@@ -256,7 +264,9 @@ def get_collate_fn_memory_efficient(params):
                 sample_dict[key] = (raw_sample, correctness, [])
             sample_dict[key][2].append(detailed_info)
         for raw_sample, correctness, detailed_infos in sample_dict.values():
-            for j in range(min(len(correctness), len(detailed_infos))):
+            if len(correctness) != len(detailed_infos):
+                raise ValueError("Label count does not match the candidate count")
+            for j in range(len(correctness)):
                 detailed_sample = {
                     "prompt": raw_sample.get("prompt", ""),
                     "steps": raw_sample.get("steps", []),
@@ -295,6 +305,8 @@ def get_collate_fn_dpo_memory_efficient(params):
                 prompt = raw_sample.get("prompt", "")
                 raw_paths = raw_sample.get("steps", [])
                 correctness = raw_sample.get("correctness", [])
+                if len(correctness) != len(raw_paths):
+                    raise ValueError("Label count does not match the candidate count")
                 batch_prompts = []
                 batch_reasoning = []
                 for j, reasoning_steps in enumerate(raw_paths):
@@ -315,10 +327,11 @@ def get_collate_fn_dpo_memory_efficient(params):
                     "steps": raw_paths,
                     "detailed_paths": detailed_info_list
                 }
+                if len(correctness) != len(detailed_info_list):
+                    raise ValueError("Label count does not match the candidate count")
                 pos_indices = []
                 neg_indices = []
-                num_candidates = min(len(correctness), len(detailed_info_list))
-                for j in range(num_candidates):
+                for j in range(len(correctness)):
                     if correctness[j]:
                         pos_indices.append(j)
                     else:
@@ -335,7 +348,7 @@ def get_collate_fn_dpo_memory_efficient(params):
                             neg_features.append(neg_feat)
                             neg_lengths.append(neg_len)
             except Exception as e:
-                continue
+                raise RuntimeError("Failed to extract training features") from e
         if not pos_features:
             return None
         padded_pos = pad_sequence(pos_features, batch_first=True, padding_value=0)
@@ -365,6 +378,8 @@ def get_collate_fn_multi_memory_efficient(params):
                 prompt = raw_sample.get("prompt", "")
                 raw_paths = raw_sample.get("steps", [])
                 correctness = raw_sample.get("correctness", [])
+                if len(correctness) != len(raw_paths):
+                    raise ValueError("Label count does not match the candidate count")
                 if len(correctness) < 2 or len(raw_paths) < 2:
                     continue
                 batch_prompts = []
@@ -382,9 +397,11 @@ def get_collate_fn_multi_memory_efficient(params):
                     )
                 if len(detailed_info_list) < 2:
                     continue
+                if len(correctness) != len(detailed_info_list):
+                    raise ValueError("Label count does not match the candidate count")
                 candidates = []
                 detailed_sample = {"prompt": prompt, "steps": raw_paths, "detailed_paths": detailed_info_list}
-                for j in range(min(len(correctness), len(detailed_info_list))):
+                for j in range(len(correctness)):
                     candidate = extract_candidate_features(raw_sample, detailed_sample, j)
                     if candidate is not None:
                         candidates.append(candidate)
@@ -393,7 +410,7 @@ def get_collate_fn_multi_memory_efficient(params):
                 features, labels, lengths = zip(*candidates)
                 new_batch.append((list(features), list(labels), list(lengths)))
             except Exception as e:
-                continue
+                raise RuntimeError("Failed to extract training features") from e
         return new_batch
 
     return collate_fn_multi_memory_efficient
@@ -414,53 +431,69 @@ class RawRewardDataset(Dataset):
         return self.data[idx]
 
 
+def split_prompt_rows(records, ratio, seed):
+    if ratio is None or ratio == 0:
+        return list(range(len(records))), []
+    if not 0 < ratio < 1:
+        raise ValueError("Use a validation fraction in [0, 1)")
+    groups = {}
+    for row, record in enumerate(records):
+        prompt = record.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"Missing prompt at row {row}")
+        groups.setdefault(prompt, []).append(row)
+    cut = int(len(groups) * (1 - ratio))
+    if cut == 0 or cut == len(groups):
+        raise ValueError("Need at least one distinct prompt in each split")
+    indices = torch.randperm(len(groups), generator=torch.Generator().manual_seed(seed)).tolist()
+    rows = list(groups.values())
+
+    def expand(order):
+        return [row for index in order for row in rows[index]]
+
+    return expand(indices[:cut]), expand(indices[cut:])
+
+
 def train_reward_model(reward_model, optimizer, summary_data, detailed_data, args, device, raw_data=None,
-                       extra_params=None):
+                       extra_params=None, last_checkpoint=None):
     """
     Train the reward model on the provided dataset.
     If memory efficient mode is enabled (args.memory_efficient=True), the raw_data is used
     along with on-the-fly candidate extraction via a custom collate function.
     Otherwise, pre-extracted summary_data and detailed_data are used.
     """
-    if args.memory_efficient:
-        dataset = RawRewardDataset(raw_data)
-        if args.method in ["ce", "hinge"]:
-            collate_function = get_collate_fn_memory_efficient(extra_params)
-        elif args.method == "dpo":
-            collate_function = get_collate_fn_dpo_memory_efficient(extra_params)
-        elif args.method in ["infonca", "nca"]:
-            collate_function = get_collate_fn_multi_memory_efficient(extra_params)
-        else:
-            raise ValueError(f"Unknown method: {args.method}")
-    else:
-        if args.method in ["ce", "hinge"]:
-            dataset = InMemoryRewardDataset(summary_data, detailed_data)
-            collate_function = collate_fn
-        elif args.method == "dpo":
-            dataset = DPORewardDataset(summary_data, detailed_data)
-            collate_function = collate_fn_dpo
-        elif args.method in ["infonca", "nca"]:
-            dataset = MultiCandidateRewardDataset(summary_data, detailed_data)
-            collate_function = collate_fn_multi
-        else:
-            raise ValueError(f"Unknown method: {args.method}")
+    if args.reward_epochs < 1:
+        raise ValueError("Training requires at least one epoch")
+    # Assign prompts before expanding them into individual candidates or pairs.
+    records = raw_data if args.memory_efficient else summary_data
+    if not args.memory_efficient and len(records) != len(detailed_data):
+        raise ValueError("Summary and feature files have different lengths")
+    train_rows, val_rows = split_prompt_rows(records, args.train_val_split_ratio, args.seed)
 
-    if args.train_val_split_ratio is not None and 0 < args.train_val_split_ratio < 1:
-        total = len(dataset)
-        train_size = int(total * (1 - args.train_val_split_ratio))
-        val_size = total - train_size
-        train_dataset, val_dataset = torch.utils.data.random_split(
-            dataset, [train_size, val_size],
-            generator=torch.Generator().manual_seed(args.seed)
-        )
-        train_dataloader = DataLoader(train_dataset, batch_size=args.reward_batch_size, shuffle=True,
-                                      collate_fn=collate_function)
-        val_dataloader = DataLoader(val_dataset, batch_size=args.reward_batch_size, shuffle=False,
-                                    collate_fn=collate_function)
+    if args.method in ("ce", "hinge"):
+        cls, collate, factory = InMemoryRewardDataset, collate_fn, get_collate_fn_memory_efficient
+    elif args.method == "dpo":
+        cls, collate, factory = DPORewardDataset, collate_fn_dpo, get_collate_fn_dpo_memory_efficient
+    elif args.method in ("infonca", "nca"):
+        cls, collate, factory = MultiCandidateRewardDataset, collate_fn_multi, get_collate_fn_multi_memory_efficient
     else:
-        train_dataloader = DataLoader(dataset, batch_size=args.reward_batch_size, shuffle=True,
-                                      collate_fn=collate_function)
-        val_dataloader = None
+        raise ValueError(f"Unknown method: {args.method}")
+    if args.memory_efficient:
+        collate = factory(extra_params)
+
+    def loader(rows, shuffle):
+        selected = [records[i] for i in rows]
+        if args.memory_efficient:
+            dataset = RawRewardDataset(selected)
+        else:
+            dataset = cls(selected, [detailed_data[i] for i in rows])
+        if not len(dataset):
+            raise ValueError("No examples after expanding the prompt split")
+        return DataLoader(dataset, batch_size=args.reward_batch_size, shuffle=shuffle, collate_fn=collate)
+
+    train_dataloader = loader(train_rows, True)
+    val_dataloader = loader(val_rows, False) if val_rows else None
+    print(f"Source rows: train={len(train_rows)}, validation={len(val_rows)}, seed={args.seed}")
 
     if args.method == "hinge":
         def hinge_loss(outputs, labels):
@@ -476,10 +509,10 @@ def train_reward_model(reward_model, optimizer, summary_data, detailed_data, arg
     patience = 3  # Early stopping patience.
     best_val_loss = float('inf')
     patience_counter = 0
-    best_reward_model = None
+    best_state, best_epoch = None, None
 
     for epoch in range(args.reward_epochs):
-        epoch_loss = 0.0
+        epoch_loss, updates = 0.0, 0
         progress_bar = tqdm(train_dataloader, desc=f"Reward Model Training Epoch {epoch + 1}/{args.reward_epochs}",
                             leave=False)
         if args.method in ["ce", "hinge"]:
@@ -494,6 +527,7 @@ def train_reward_model(reward_model, optimizer, summary_data, detailed_data, arg
                 loss = criterion(outputs, labels)
                 loss.backward()
                 optimizer.step()
+                updates += 1
                 epoch_loss += loss.item()
                 progress_bar.set_postfix({"Loss": f"{loss.item():.4f}"})
         elif args.method == "dpo":
@@ -509,6 +543,7 @@ def train_reward_model(reward_model, optimizer, summary_data, detailed_data, arg
                 loss = dpo_loss(r_pos, r_neg)
                 loss.backward()
                 optimizer.step()
+                updates += 1
                 epoch_loss += loss.item()
                 progress_bar.set_postfix({"Loss": f"{loss.item():.4f}"})
         elif args.method in ["infonca", "nca"]:
@@ -535,15 +570,18 @@ def train_reward_model(reward_model, optimizer, summary_data, detailed_data, arg
                     optimizer.zero_grad()
                     loss.backward()
                     optimizer.step()
+                    updates += 1
                     epoch_loss += loss.item()
                     progress_bar.set_postfix({"Loss": f"{loss.item():.4f}"})
-        avg_train_loss = epoch_loss / len(train_dataloader) if len(train_dataloader) > 0 else 0.0
-        print(f"Epoch {epoch + 1}/{args.reward_epochs}, Train Loss: {avg_train_loss:.4f}")
+        if not updates:
+            raise RuntimeError("Training contained no usable examples")
+        avg_train_loss = epoch_loss / updates
+        print(f"Epoch {epoch + 1}/{args.reward_epochs}, Mean update loss: {avg_train_loss:.4f} ({updates} steps)")
 
         # Validation phase.
         if val_dataloader is not None:
             reward_model.eval()
-            val_loss = 0.0
+            val_loss, valid_count = 0.0, 0
             with torch.no_grad():
                 if args.method in ["ce", "hinge"]:
                     for batch in val_dataloader:
@@ -554,6 +592,7 @@ def train_reward_model(reward_model, optimizer, summary_data, detailed_data, arg
                         labels = labels.to(device)
                         outputs = reward_model(features, lengths)
                         loss = criterion(outputs, labels)
+                        valid_count += features.size(0)
                         val_loss += loss.item() * features.size(0)
                 elif args.method == "dpo":
                     for batch in val_dataloader:
@@ -565,10 +604,13 @@ def train_reward_model(reward_model, optimizer, summary_data, detailed_data, arg
                         r_pos = reward_model(pos_features, pos_lengths)
                         r_neg = reward_model(neg_features, neg_lengths)
                         loss = dpo_loss(r_pos, r_neg)
+                        valid_count += pos_features.size(0)
                         val_loss += loss.item() * pos_features.size(0)
                 elif args.method in ["infonca", "nca"]:
                     sample_losses = []
                     for batch in val_dataloader:
+                        if not batch:
+                            continue
                         for features_list, labels_list, lengths_list in batch:
                             candidate_rewards = []
                             for feat, length in zip(features_list, lengths_list):
@@ -584,20 +626,35 @@ def train_reward_model(reward_model, optimizer, summary_data, detailed_data, arg
                             sample_losses.append(loss_sample)
                     if sample_losses:
                         val_loss = torch.stack(sample_losses).mean().item() * len(sample_losses)
-            avg_val_loss = val_loss / (len(val_dataloader.dataset) if val_dataloader is not None else 1)
-            print(f"Epoch {epoch + 1}/{args.reward_epochs}, Val Loss: {avg_val_loss:.4f}")
+                    valid_count = len(sample_losses)
+            if not valid_count:
+                raise RuntimeError("Validation contained no usable examples")
+            avg_val_loss = val_loss / valid_count
+            if not math.isfinite(avg_val_loss):
+                raise FloatingPointError("Non-finite validation loss")
+            print(f"Epoch {epoch + 1}/{args.reward_epochs}, Val Loss: {avg_val_loss:.8g} (n={valid_count})")
             reward_model.train()
             if avg_val_loss < best_val_loss:
                 best_val_loss = avg_val_loss
                 patience_counter = 0
-                best_reward_model = reward_model
+                # A live module or a shallow state_dict copy tracks subsequent optimizer steps.
+                best_state = {k: v.detach().cpu().clone() for k, v in reward_model.state_dict().items()}
+                best_epoch = epoch + 1
             else:
                 patience_counter += 1
                 if patience_counter >= patience:
                     print(f"Early stopping triggered at epoch {epoch + 1} due to no improvement in validation loss.")
                     break
 
-    return best_reward_model if best_reward_model is not None else reward_model
+    if last_checkpoint is not None:
+        torch.save(reward_model.state_dict(), last_checkpoint)
+        print(f"Saved final epoch {epoch + 1} to {last_checkpoint}")
+    if val_dataloader is not None:
+        if best_state is None:
+            raise RuntimeError("No finite validation checkpoint")
+        reward_model.load_state_dict(best_state)
+        print(f"Restored epoch {best_epoch} (validation loss {best_val_loss:.8g})")
+    return reward_model
 
 
 def process_data_and_train(args):
@@ -621,35 +678,27 @@ def process_data_and_train(args):
         # Determine feature dimension and n_rollouts from the first valid sample.
         feature_dim = None
         for sample in ds:
-            try:
-                prompt = sample.get("prompt", "")
-                raw_paths = sample.get("steps", [])
-                if not raw_paths:
-                    continue
-                n_rollouts = len(raw_paths)
-                if args.logits_mode:
-                    # Use logits extraction: our reward model will use final logits.
-                    detailed_info = extract_logits_info_for_reasoning_path(
-                        prompt, instruction, raw_paths[0], args.separator, tokenizer, model_lm, to_cpu=True
-                    )
-                    logits_tensor = detailed_info["logits"]  # shape (1, L, vocab_size)
-                    feature_dim = logits_tensor.shape[-1]  # Use the logits dimension
-                    print(f"Detected feature dimension (logits mode): {feature_dim}")
-                else:
-                    detailed_info = extract_detailed_info_for_reasoning_path(
-                        prompt, instruction, raw_paths[0], args.separator, args.layers, tokenizer, model_lm, args.apply_norm
-                    )
-                    hs = detailed_info["hidden_states"]
-                    sorted_layers = sorted(hs.keys(), key=lambda x: int(x))
-                    fd = 0
-                    for layer in sorted_layers:
-                        if hs[layer] is not None:
-                            fd += hs[layer].shape[-1]
-                    feature_dim = fd
-                    print(f"Detected feature dimension: {feature_dim}")
-                break
-            except Exception as e:
+            prompt = sample.get("prompt", "")
+            raw_paths = sample.get("steps", [])
+            if not raw_paths:
                 continue
+            n_rollouts = len(raw_paths)
+            if args.logits_mode:
+                detailed_info = extract_logits_info_for_reasoning_path(
+                    prompt, instruction, raw_paths[0], args.separator, tokenizer, model_lm, to_cpu=True
+                )
+                logits_tensor = detailed_info["logits"]  # shape (1, L, vocab_size)
+                feature_dim = logits_tensor.shape[-1]
+                print(f"Detected feature dimension (logits mode): {feature_dim}")
+            else:
+                detailed_info = extract_detailed_info_for_reasoning_path(
+                    prompt, instruction, raw_paths[0], args.separator, args.layers, tokenizer, model_lm, args.apply_norm
+                )
+                hs = detailed_info["hidden_states"]
+                sorted_layers = sorted(hs.keys(), key=lambda x: int(x))
+                feature_dim = sum(hs[layer].shape[-1] for layer in sorted_layers if hs[layer] is not None)
+                print(f"Detected feature dimension: {feature_dim}")
+            break
         if feature_dim is None:
             raise ValueError("No valid sample with detailed information was found in memory efficient mode.")
         args.reward_batch_size = max(args.reward_batch_size // n_rollouts, 1)
@@ -674,26 +723,19 @@ def process_data_and_train(args):
                 prompt = sample.get("prompt", "")
                 raw_paths = sample.get("steps", [])
                 if not isinstance(raw_paths, list):
-                    print(f"Skipping sample {i}: steps field format error.")
-                    pbar.update(1)
-                    continue
-                try:
-                    detailed_info_paths = []
-                    for reasoning_steps in raw_paths:
-                        if args.logits_mode:
-                            info = extract_logits_info_for_reasoning_path(
-                                prompt, instruction, reasoning_steps, args.separator, tokenizer, model_lm, to_cpu=True
-                            )
-                        else:
-                            info = extract_detailed_info_for_reasoning_path(
-                                prompt, instruction, reasoning_steps, args.separator, args.layers, tokenizer, model_lm,
-                                args.apply_norm
-                            )
-                        detailed_info_paths.append(info)
-                except Exception as e:
-                    print(f"Skipping sample {i}: {str(e)}")
-                    pbar.update(1)
-                    continue
+                    raise ValueError(f"Sample {i}: steps field must be a list")
+                detailed_info_paths = []
+                for reasoning_steps in raw_paths:
+                    if args.logits_mode:
+                        info = extract_logits_info_for_reasoning_path(
+                            prompt, instruction, reasoning_steps, args.separator, tokenizer, model_lm, to_cpu=True
+                        )
+                    else:
+                        info = extract_detailed_info_for_reasoning_path(
+                            prompt, instruction, reasoning_steps, args.separator, args.layers, tokenizer, model_lm,
+                            args.apply_norm
+                        )
+                    detailed_info_paths.append(info)
                 output_sample = {
                     "prompt": prompt,
                     "reference": sample.get("reference", ""),
@@ -740,15 +782,12 @@ def process_data_and_train(args):
         else:
             output_file = args.output_model_file
 
-        base_model = LinearRewardModel(feature_dim, disable_gate=args.disable_gate).to(device)
-        if args.use_dim_reduction:
-            dim_reduction = DimReduction(feature_dim, args.dim_reduction_dim).to(device)
-            base_model = RewardModelWithDimReduction(base_model, dim_reduction).to(device)
-        reward_model = base_model
+        reward_model = LinearRewardModel(feature_dim, disable_gate=args.disable_gate).to(device)
         reward_optimizer = optim.AdamW(
             reward_model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay
         )
 
+        last_checkpoint = output_file + ".last" if args.save_last else None
         if args.memory_efficient:
             print(f"Training reward model for method '{method}' on {len(ds)} raw samples (memory efficient mode)...")
             extra_params = {
@@ -761,11 +800,11 @@ def process_data_and_train(args):
                 "logits_mode": args.logits_mode
             }
             reward_model = train_reward_model(reward_model, reward_optimizer, None, None, args, device,
-                                              raw_data=ds, extra_params=extra_params)
+                                              raw_data=ds, extra_params=extra_params, last_checkpoint=last_checkpoint)
         else:
             print(f"Training reward model for method '{method}' on {len(summary_samples)} samples...")
             reward_model = train_reward_model(reward_model, reward_optimizer, summary_samples, detailed_samples, args,
-                                              device)
+                                              device, last_checkpoint=last_checkpoint)
         torch.save(reward_model.state_dict(), output_file)
         print(f"Training completed for method '{method}'. Reward model saved to {output_file}")
 
@@ -803,13 +842,15 @@ def main():
     parser.add_argument("--output_model_file", type=str, default=None,
                         help="Base path to save the trained reward models. Method name will be appended if not provided explicitly.")
     # Training arguments.
+    parser.add_argument("--save_last", action="store_true",
+                        help="Also save the final epoch before restoration to <checkpoint>.last")
     parser.add_argument("--train_val_split_ratio", type=float, default=0.2,
                         help="Fraction of data for validation (default: 0.2)")
     parser.add_argument("--methods", type=str, nargs="+", choices=["ce", "hinge", "dpo", "infonca", "nca"],
                         default=["ce", "hinge", "dpo", "infonca", "nca"],
-                        help="List of reward methods: 'ce' for cross entropy, 'hinge' for hinge loss, 'dpo', 'infonca', or 'nca' for contrastive losses")
+                        help="List of reward methods: 'ce' for cross entropy, 'hinge' for hinge loss, 'dpo' for pairwise logistic loss, 'infonca' or 'nca' for contrastive losses")
     parser.add_argument("--use_dim_reduction", action="store_true",
-                        help="If set, apply fixed dimensionality reduction before the reward model")
+                        help="Not implemented in this version. Reserved option for applying fixed dimensionality reduction before the reward model.")
     parser.add_argument("--dim_reduction_dim", type=int, default=128,
                         help="Target dimension for dimensionality reduction (default: 128)")
     parser.add_argument("--alpha", type=float, default=0.01,
@@ -817,11 +858,16 @@ def main():
     parser.add_argument("--memory_efficient", action="store_true",
                         help="If set, use memory efficient mode where candidate features are extracted on-the-fly during training.")
     parser.add_argument("--logits_mode", action="store_true",
-                        help="If set, use the final logits of the model instead of hidden states. This "
-                             "enables training when hidden states are unavailable (e.g., for closed-source models).")
+                        help="If set, use the local model's full-vocabulary output logits instead of hidden states.")
 
     args = parser.parse_args()
+    if args.use_dim_reduction:
+        parser.error("--use_dim_reduction is not supported in this version.")
+    if args.apply_norm and args.logits_mode:
+        parser.error("--apply_norm is only supported for hidden-state extraction, not --logits_mode.")
 
+    if args.output_model_file is not None and len(args.methods) != 1:
+        parser.error("Use one --methods value with --output_model_file to avoid overwriting checkpoints")
     if args.output_model_file is not None:
         output_dir = os.path.dirname(args.output_model_file)
         if output_dir and not os.path.exists(output_dir):

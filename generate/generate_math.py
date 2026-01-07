@@ -4,11 +4,9 @@ import sys
 import os
 import json
 import math
-from vllm import LLM, SamplingParams
 import torch
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
-from generate.generate_utils import *
 from utils import set_seed
 
 
@@ -66,10 +64,18 @@ def format_prompt(problem):
     return [{"role": "user", "content": prompt}, ]
 
 
+def math_input_file(split, override=None):
+    if override is not None:
+        return override
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", f"{split}_math.jsonl")
+
+
 @torch.no_grad()
 def main(args):
-    if args.input_file is None:
-        args.input_file = f"data/math/{args.split}_math.jsonl"
+    from vllm import LLM, SamplingParams
+    from generate.generate_utils import evaluate_math
+
+    args.input_file = math_input_file(args.split, args.input_file)
 
     if args.n_rollouts is None:
         if args.split == "train":

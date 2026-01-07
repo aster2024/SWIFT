@@ -4,6 +4,7 @@ import random
 import numpy as np
 import warnings
 import json
+import hashlib
 from torch.nn.utils.rnn import pad_sequence
 import re
 
@@ -17,66 +18,73 @@ def segment_token_ids(full_token_id_list, boundaries):
     return segments
 
 
+def _tokenize_and_find_boundaries(prompt_text, reasoning_steps, separator, tokenizer):
+    """
+    Render a [user, assistant] conversation with add_generation_prompt=False and compute
+    model-agnostic token boundaries for the prompt and each reasoning step without
+    hardcoding model-specific special tokens (fixing Mistral/Ministral </s> prefix drift).
+    """
+    full_assistant_answer = separator.join(reasoning_steps)
+    conversation = [
+        {"role": "user", "content": prompt_text},
+        {"role": "assistant", "content": full_assistant_answer},
+    ]
+    inputs = tokenizer.apply_chat_template(
+        conversation,
+        add_generation_prompt=False,
+        return_dict=True,
+        return_tensors="pt",
+    )
+    full_token_ids = inputs["input_ids"][0].tolist()
+    full_len = len(full_token_ids)
+
+    prefix_text = tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt_text}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    full_text = tokenizer.apply_chat_template(
+        conversation,
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+
+    if full_text.startswith(prefix_text):
+        prefix_ids = tokenizer.encode(prefix_text, add_special_tokens=False)
+        prompt_len = min(len(prefix_ids), full_len)
+        boundaries = [(0, prompt_len)]
+        last_length = prompt_len
+        for i in range(len(reasoning_steps)):
+            if (i + 1) == len(reasoning_steps):
+                current_length = full_len
+            else:
+                partial = separator.join(reasoning_steps[: i + 1]) + separator
+                current_ids = tokenizer.encode(prefix_text + partial, add_special_tokens=False)
+                current_length = min(max(len(current_ids), last_length), full_len)
+            boundaries.append((last_length, current_length))
+            last_length = current_length
+        return conversation, inputs, full_token_ids, boundaries
+
+    # Fallback when template prefix does not literally prefix full_text
+    prompt_ids = tokenizer.encode(prefix_text, add_special_tokens=False)
+    prompt_len = min(len(prompt_ids), full_len)
+    boundaries = [(0, prompt_len)]
+    if reasoning_steps:
+        boundaries.append((prompt_len, full_len))
+    return conversation, inputs, full_token_ids, boundaries
+
+
 def extract_detailed_info_for_reasoning_path(prompt, instruction, reasoning_steps, separator, layers, tokenizer, model,
                                              apply_norm=False, to_cpu=True):
     """
     For a given prompt and list of reasoning steps, construct a dialogue, obtain model outputs,
-    and determine token boundaries using robust conversation prefix processing.
-
-    If apply_norm is True, apply the model's normalization function (retrieved using get_norm_and_head)
-    to all hidden states before they are saved.
+    and determine token boundaries using model-agnostic conversation prefix processing.
     """
-    full_assistant_answer = separator.join(reasoning_steps)
-    prompt = instruction + prompt
-    conversation = [
-        {"role": "user", "content": prompt},
-        {"role": "assistant", "content": full_assistant_answer}
-    ]
-    inputs = tokenizer.apply_chat_template(
-        conversation,
-        add_generation_prompt=True,
-        return_dict=True,
-        return_tensors="pt"
+    prompt_text = instruction + prompt
+    conversation, inputs, full_token_ids, boundaries = _tokenize_and_find_boundaries(
+        prompt_text, reasoning_steps, separator, tokenizer
     )
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
-    full_token_ids = inputs["input_ids"][0].tolist()
-
-    boundaries = []
-
-    conversation_prefix = [
-        {"role": "user", "content": prompt},
-        {"role": "assistant", "content": ""}
-    ]
-    conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False)
-    conv = conv.strip()
-
-    if conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-        conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-    if conv.endswith("<|eot_id|>"):
-        conv = conv[:-len("<|eot_id|>")]
-    prompt_ids = tokenizer.encode(conv, add_special_tokens=False)
-    boundaries.append((0, len(prompt_ids)))
-    last_length = len(prompt_ids)
-
-    for i in range(len(reasoning_steps)):
-        partial_answer = separator.join(reasoning_steps[: i + 1])
-        conversation_prefix = [
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": partial_answer}
-        ]
-        conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False)
-        conv = conv.strip()
-        # If this is NOT the final reasoning step, remove trailing special tokens.
-        if (i + 1) != len(reasoning_steps) and conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-            conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-        if (i + 1) != len(reasoning_steps) and conv.endswith("<|eot_id|>"):
-            conv = conv[:-len("<|eot_id|>")]
-        if (i + 1) != len(reasoning_steps):
-            conv += separator
-        current_ids = tokenizer.encode(conv, add_special_tokens=False)
-        current_length = len(current_ids)
-        boundaries.append((last_length, current_length))
-        last_length = current_length
 
     with torch.no_grad():
         outputs = model(**inputs, output_hidden_states=True, use_cache=False)
@@ -144,17 +152,8 @@ def extract_detailed_info_for_reasoning_path_batch(prompts, reasoning_steps_list
         prompt = prompts[idx]
         reasoning_steps = reasoning_steps_list[idx]
 
-        full_assistant_answer = separator.join(reasoning_steps)
-        conversation = [
-            {"role": "user", "content": instruction + prompt},
-            {"role": "assistant", "content": full_assistant_answer}
-        ]
-
-        inputs = tokenizer.apply_chat_template(
-            conversation,
-            add_generation_prompt=True,
-            return_dict=True,
-            return_tensors="pt"
+        conversation, inputs, full_token_ids, boundaries = _tokenize_and_find_boundaries(
+            instruction + prompt, reasoning_steps, separator, tokenizer
         )
 
         input_ids = inputs["input_ids"][0]  # shape: (L,)
@@ -162,49 +161,8 @@ def extract_detailed_info_for_reasoning_path_batch(prompts, reasoning_steps_list
 
         batched_input_ids.append(input_ids)
         batched_attention_masks.append(attention_mask)
-        full_token_ids = input_ids.tolist()
         full_token_ids_batch.append(full_token_ids)
         conversations_batch.append(conversation)
-
-        boundaries = []
-        # First boundary: process conversation prefix with an empty assistant answer.
-        conversation_prefix = [
-            {"role": "user", "content": instruction + prompt},
-            {"role": "assistant", "content": ""}
-        ]
-        conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False)
-        conv = conv.strip()
-        # Remove trailing special tokens if present.
-        if conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-            conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-        if conv.endswith("<|eot_id|>"):
-            conv = conv[:-len("<|eot_id|>")]
-        prompt_ids = tokenizer.encode(conv, add_special_tokens=False)
-        boundaries.append((0, len(prompt_ids)))
-        last_length = len(prompt_ids)
-
-        # Compute boundaries for each partial reasoning step.
-        for i in range(len(reasoning_steps)):
-            partial_answer = separator.join(reasoning_steps[: i + 1])
-            conversation_prefix = [
-                {"role": "user", "content": instruction + prompt},
-                {"role": "assistant", "content": partial_answer}
-            ]
-            conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False)
-            conv = conv.strip()
-            # For non-final steps, remove any trailing special tokens.
-            if (i + 1) != len(reasoning_steps) and conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-                conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-            if (i + 1) != len(reasoning_steps) and conv.endswith("<|eot_id|>"):
-                conv = conv[:-len("<|eot_id|>")]
-            # If not the final step, add the separator.
-            if (i + 1) != len(reasoning_steps):
-                conv += separator
-            current_ids = tokenizer.encode(conv, add_special_tokens=False)
-            current_length = len(current_ids)
-            boundaries.append((last_length, current_length))
-            last_length = current_length
-
         boundaries_batch.append(boundaries)
 
     # Pad the input_ids and attention masks to the maximum sequence length in the batch.
@@ -331,42 +289,6 @@ class LinearRewardModel(nn.Module):
         return avg_scores
 
 
-class DimReduction(nn.Module):
-    """
-    A fixed linear projection for dimensionality reduction.
-    This module ensures that both training and testing use a consistent projection.
-    """
-
-    def __init__(self, input_dim, output_dim):
-        raise NotImplementedError("This class is not ready for use.")
-        super(DimReduction, self).__init__()
-        self.proj = nn.Linear(input_dim, output_dim)
-
-    def forward(self, x):
-        raise NotImplementedError("This class is not ready for use.")
-        # x: (batch_size, seq_length, input_dim)
-        return self.proj(x)
-
-
-class RewardModelWithDimReduction(nn.Module):
-    """
-    A wrapper that first applies a fixed dimension reduction,
-    then applies the base reward model.
-    """
-
-    def __init__(self, base_model, dim_reduction):
-        raise NotImplementedError("This class is not ready for use.")
-        super(RewardModelWithDimReduction, self).__init__()
-        self.dim_reduction = dim_reduction
-        self.base_model = base_model
-
-    def forward(self, x, lengths):
-        raise NotImplementedError("This class is not ready for use.")
-        # Reduce the feature dimension before feeding to the base model.
-        x_reduced = self.dim_reduction(x)
-        return self.base_model(x_reduced, lengths)
-
-
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
@@ -429,7 +351,7 @@ def extract_candidate_features(summary_sample, detailed_sample, reasoning_idx):
     else:
         reward_start = 0
         first_layer_key = sorted(hidden_states.keys(), key=lambda x: int(x))[0]
-        token_seq_length = len(hidden_states[first_layer_key])
+        token_seq_length = len(hidden_states[first_layer_key][0])
         reward_end = token_seq_length
 
     # Concatenate hidden states from selected layers.
@@ -448,6 +370,21 @@ def extract_candidate_features(summary_sample, detailed_sample, reasoning_idx):
     token_features = torch.cat(layer_tensors, dim=-1)
     candidate_length = token_features.size(0)
     return token_features, label, candidate_length
+
+def candidate_digest(sample):
+    """Match the raw response and the steps used to replay its features."""
+    response, steps = sample.get("response"), sample.get("steps")
+    if not isinstance(response, str) or not isinstance(steps, list) or not all(isinstance(s, str) for s in steps):
+        raise ValueError("Expected a response string and a list of steps")
+    text = json.dumps([response, steps], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def binary_label(value):
+    if type(value) not in (bool, int, float) or value not in (0, 1):
+        raise ValueError("Expected boolean or binary correctness")
+    return int(value)
+
 
 def load_data(file_name):
     """
@@ -514,77 +451,6 @@ def get_token_features(detailed_info):
     token_features = torch.cat(layer_tensors, dim=-1)
     return token_features
 
-
-
-def compute_metrics(groups, k_vals, ext_reward_mode="none"):
-    """
-    Calculate pass@k accuracy for each k value.
-
-    Depending on the chosen external reward integration mode, the candidate selection is modified.
-    Modes:
-      - "none": Use only the reward model's reward (original behavior).
-      - "ranking": For each group, compute separate rankings for the reward and the external reward,
-                   then compute a combined ranking (the worse, i.e., larger, of the two).
-                   Then select the candidate with the lowest combined rank among the top k.
-      - "scaling": For each group, scale the reward and external reward to [0,1] and average them.
-                   Then select the candidate with the highest combined score among the top k.
-    """
-    metrics = {}
-    for k in k_vals:
-        correct_count = 0
-        total = len(groups)
-        for group in groups:
-            if ext_reward_mode == "none":
-                topk = group[:k]
-                if topk:
-                    best_candidate = max(topk, key=lambda x: x["reward"])
-                    if best_candidate["correctness"]:
-                        correct_count += 1
-            elif ext_reward_mode == "ranking":
-                sorted_by_reward = sorted(group, key=lambda x: x["reward"], reverse=True)
-                reward_ranks = {id(c): idx for idx, c in enumerate(sorted_by_reward)}
-                # Compute ranking from the external reward (higher is better)
-                sorted_by_ext = sorted(group, key=lambda x: x["ext_reward"], reverse=True)
-                ext_ranks = {id(c): idx for idx, c in enumerate(sorted_by_ext)}
-                # Compute combined ranking: the worse (larger index) of the two rankings for each candidate
-                for candidate in group:
-                    candidate["combined_rank"] = max(reward_ranks[id(candidate)], ext_ranks[id(candidate)])
-                # Sort candidates by combined ranking in ascending order (lower rank is better)
-                sorted_candidates = sorted(group, key=lambda x: x["combined_rank"])
-                topk = sorted_candidates[:k]
-                if topk:
-                    best_candidate = topk[0]
-                    if best_candidate["correctness"]:
-                        correct_count += 1
-            elif ext_reward_mode == "scaling":
-                # Combined scaling integration method
-                rewards = [c["reward"] for c in group]
-                ext_rewards = [c["ext_reward"] for c in group]
-                r_min, r_max = min(rewards), max(rewards)
-                er_min, er_max = min(ext_rewards), max(ext_rewards)
-                for candidate in group:
-                    # Scale the reward model's reward to [0,1]
-                    if r_max - r_min != 0:
-                        norm_reward = (candidate["reward"] - r_min) / (r_max - r_min)
-                    else:
-                        norm_reward = 1.0
-                    # Scale the external reward to [0,1]
-                    if er_max - er_min != 0:
-                        norm_ext = (candidate["ext_reward"] - er_min) / (er_max - er_min)
-                    else:
-                        norm_ext = 1.0
-                    candidate["integrated_score"] = (norm_reward + norm_ext) / 2.0
-                # Sort candidates by integrated score in descending order (higher is better)
-                sorted_candidates = sorted(group, key=lambda x: x["integrated_score"], reverse=True)
-                topk = sorted_candidates[:k]
-                if topk:
-                    best_candidate = topk[0]
-                    if best_candidate["correctness"]:
-                        correct_count += 1
-            else:
-                raise ValueError(f"Invalid external reward integration mode: {ext_reward_mode}")
-        metrics[k] = round((correct_count / total) * 100, 1) if total > 0 else 0.0
-    return metrics
 
 
 def extract_avg_response_feature(prompt, reasoning_steps, separator, layers, tokenizer, model, apply_norm=False):
@@ -676,54 +542,13 @@ def extract_logits_info_for_reasoning_path(prompt, instruction, reasoning_steps,
                                            to_cpu=True):
     """
     For a given prompt and list of reasoning steps, construct a dialogue, obtain model outputs,
-    and extract logits (instead of hidden states). This is useful when hidden states are unavailable.
+    and extract local full-vocabulary logits (instead of hidden states).
     """
-    full_assistant_answer = separator.join(reasoning_steps)
-    prompt = instruction + prompt
-    conversation = [
-        {"role": "user", "content": prompt},
-        {"role": "assistant", "content": full_assistant_answer}
-    ]
-    inputs = tokenizer.apply_chat_template(
-        conversation,
-        add_generation_prompt=True,
-        return_dict=True,
-        return_tensors="pt"
+    prompt_text = instruction + prompt
+    conversation, inputs, full_token_ids, boundaries = _tokenize_and_find_boundaries(
+        prompt_text, reasoning_steps, separator, tokenizer
     )
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
-    full_token_ids = inputs["input_ids"][0].tolist()
-
-    boundaries = []
-    conversation_prefix = [
-        {"role": "user", "content": prompt},
-        {"role": "assistant", "content": ""}
-    ]
-    conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False).strip()
-    if conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-        conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-    if conv.endswith("<|eot_id|>"):
-        conv = conv[:-len("<|eot_id|>")]
-    prompt_ids = tokenizer.encode(conv, add_special_tokens=False)
-    boundaries.append((0, len(prompt_ids)))
-    last_length = len(prompt_ids)
-
-    for i in range(len(reasoning_steps)):
-        partial_answer = separator.join(reasoning_steps[: i + 1])
-        conversation_prefix = [
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": partial_answer}
-        ]
-        conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False).strip()
-        if (i + 1) != len(reasoning_steps) and conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-            conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-        if (i + 1) != len(reasoning_steps) and conv.endswith("<|eot_id|>"):
-            conv = conv[:-len("<|eot_id|>")]
-        if (i + 1) != len(reasoning_steps):
-            conv += separator
-        current_ids = tokenizer.encode(conv, add_special_tokens=False)
-        current_length = len(current_ids)
-        boundaries.append((last_length, current_length))
-        last_length = current_length
 
     with torch.no_grad():
         outputs = model(**inputs, use_cache=False)
@@ -762,17 +587,8 @@ def extract_logits_info_for_reasoning_path_batch(prompts, reasoning_steps_list, 
         prompt = prompts[idx]
         reasoning_steps = reasoning_steps_list[idx]
 
-        full_assistant_answer = separator.join(reasoning_steps)
-        conversation = [
-            {"role": "user", "content": instruction + prompt},
-            {"role": "assistant", "content": full_assistant_answer}
-        ]
-
-        inputs = tokenizer.apply_chat_template(
-            conversation,
-            add_generation_prompt=True,
-            return_dict=True,
-            return_tensors="pt"
+        conversation, inputs, full_token_ids, boundaries = _tokenize_and_find_boundaries(
+            instruction + prompt, reasoning_steps, separator, tokenizer
         )
 
         input_ids = inputs["input_ids"][0]
@@ -780,42 +596,8 @@ def extract_logits_info_for_reasoning_path_batch(prompts, reasoning_steps_list, 
 
         batched_input_ids.append(input_ids)
         batched_attention_masks.append(attention_mask)
-        full_token_ids = input_ids.tolist()
         full_token_ids_batch.append(full_token_ids)
         conversations_batch.append(conversation)
-
-        boundaries = []
-        conversation_prefix = [
-            {"role": "user", "content": instruction + prompt},
-            {"role": "assistant", "content": ""}
-        ]
-        conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False).strip()
-        if conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-            conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-        if conv.endswith("<|eot_id|>"):
-            conv = conv[:-len("<|eot_id|>")]
-        prompt_ids = tokenizer.encode(conv, add_special_tokens=False)
-        boundaries.append((0, len(prompt_ids)))
-        last_length = len(prompt_ids)
-
-        for i in range(len(reasoning_steps)):
-            partial_answer = separator.join(reasoning_steps[: i + 1])
-            conversation_prefix = [
-                {"role": "user", "content": instruction + prompt},
-                {"role": "assistant", "content": partial_answer}
-            ]
-            conv = tokenizer.apply_chat_template(conversation_prefix, tokenize=False, add_generation_prompt=False).strip()
-            if (i + 1) != len(reasoning_steps) and conv.endswith("<|start_header_id|>assistant<|end_header_id|>"):
-                conv = conv[:-len("<|start_header_id|>assistant<|end_header_id|>")]
-            if (i + 1) != len(reasoning_steps) and conv.endswith("<|eot_id|>"):
-                conv = conv[:-len("<|eot_id|>")]
-            if (i + 1) != len(reasoning_steps):
-                conv += separator
-            current_ids = tokenizer.encode(conv, add_special_tokens=False)
-            current_length = len(current_ids)
-            boundaries.append((last_length, current_length))
-            last_length = current_length
-
         boundaries_batch.append(boundaries)
 
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0

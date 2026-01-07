@@ -42,8 +42,7 @@ def save_rewards(args):
             sample0 = sample
             break
     if sample0 is None:
-        print("No samples with reasoning steps found; exiting.")
-        return
+        raise ValueError("No samples with reasoning steps found")
 
     if args.logits_mode:
         detailed_info0 = extract_logits_info_for_reasoning_path(
@@ -94,6 +93,7 @@ def save_rewards(args):
 
     results = []
     total_time = 0.0
+    replay_total = 0.0
 
     rollout_counter = {}
 
@@ -106,6 +106,16 @@ def save_rewards(args):
                 continue
             rollout_counter[unique_id] = current_count + 1
 
+        result_entry = {
+            "idx": sample["idx"],
+            "prompt": sample["prompt"],
+            "reference": sample.get("reference", ""),
+            "correctness": binary_label(sample.get("correctness")),
+            "candidate_sha256": candidate_digest(sample),
+        }
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        replay_start = time.perf_counter()
         prompt = sample["prompt"]
 
         if args.logits_mode:
@@ -133,8 +143,7 @@ def save_rewards(args):
 
         token_features = get_token_features(detailed_info)
         if token_features is None:
-            warnings.warn(f"Sample at index {idx} has no valid token features, skipping.")
-            continue
+            raise ValueError(f"Sample at index {idx} has no valid token features")
 
         seq_len = token_features.size(0)
         token_features = token_features.unsqueeze(0).to(device)
@@ -145,23 +154,24 @@ def save_rewards(args):
             warnings.warn("No valid boundaries found, using the whole sequence as one step.")
             step_boundaries = [(0, seq_len)]
 
-        result_entry = {
-            "idx": sample.get("idx", idx),
-            "prompt": prompt,
-            "reference": sample.get("reference", ""),
-            "correctness": int(sample.get("correctness", False))
-        }
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         start_time = time.perf_counter()
-        reward_score = reward_model(token_features, [seq_len])
+        with torch.no_grad():
+            reward_score = reward_model(token_features, [seq_len])
         result_entry["reward"] = reward_score.item()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         end_time = time.perf_counter()
+        replay_total += end_time - replay_start
         total_time += (end_time - start_time)
         results.append(result_entry)
-    print(f"Total reward computation time: {total_time:.4f} seconds")
+    print(f"Reward head only: {total_time:.4f} seconds")
 
+    print(f"Scoring from text, including hidden-state replay ({len(results)} samples): {replay_total:.6f} s")
     # Save computed reward results into the output file.
     with open(args.output_file, "w") as f:
-        json.dump(results, f, indent=2)
+        json.dump(results, f, indent=2, allow_nan=False)
     print(f"Reward results saved to {args.output_file}")
 
 
@@ -189,9 +199,9 @@ def main():
     parser.add_argument("--disable_gate", action="store_true",
                         help="Disable gating mechanism in the reward model.")
     parser.add_argument("--apply_norm", action="store_true",
-                        help="Apply normalization to hidden states (or logits) before reward computation.")
+                        help="Apply normalization to hidden states before reward computation (hidden-state mode only).")
     parser.add_argument("--use_dim_reduction", action="store_true",
-                        help="Add a dimension reduction layer before the reward model, if set.")
+                        help="Not implemented in this version. Reserved option for adding a dimension reduction layer before the reward model.")
     parser.add_argument("--dim_reduction_dim", type=int, default=128,
                         help="Target dimension for dimension reduction (default: 128).")
     parser.add_argument("--max_rollouts", type=int, default=None,
@@ -201,8 +211,12 @@ def main():
     parser.add_argument("--output_file", type=str, default=None,
                         help="Path to the output JSON file to save computed rewards.")
     parser.add_argument("--logits_mode", action="store_true",
-                        help="If set, use the final output logits instead of hidden states. This is useful when hidden states are unavailable (e.g., for closed-source models).")
+                        help="If set, use the local model's full-vocabulary output logits instead of hidden states.")
     args = parser.parse_args()
+    if args.use_dim_reduction:
+        parser.error("--use_dim_reduction is not supported in this version.")
+    if args.apply_norm and args.logits_mode:
+        parser.error("--apply_norm is only supported for hidden-state extraction, not --logits_mode.")
 
     if args.dataset_file is None:
         args.dataset_file = f"data/{args.dataset}/test_{args.dataset}_{args.model_name.split('/')[-1]}.json"

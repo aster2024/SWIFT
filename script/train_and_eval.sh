@@ -67,10 +67,10 @@ for model in "llama3-3b" "llama3-8b" "ministral-8b"; do
     output_dir=model/$dataset/fine_tune_baseline_$baseline-$model
     mkdir -p $output_dir
     echo "Fine-tuning baseline reward model for $model_name with method $method and max_samples $max_samples"
-    CUDA_VISIBLE_DEVICES=$cuda_device python eval/fine_tune_baseline.py --dataset $dataset --reward_name_or_path $baseline_name --train_file $train_file --eval_file $eval_file --output_dir $output_dir --output_file data/$dataset/extracted_rewards_fine_tune_$baseline-$model.jsonl --do_train --do_eval --batch_size $batch_size --max_train_samples $max_samples > log/$dataset/get_baseline_rewards_fine_tune_$baseline-$model.log
+    CUDA_VISIBLE_DEVICES=$cuda_device python eval/fine_tune_baseline.py --dataset $dataset --reward_name_or_path $baseline_name --train_file $train_file --eval_file $eval_file --output_dir $output_dir --output_file data/$dataset/extracted_rewards_fine_tune_$baseline-$model.jsonl --do_train --do_eval --num_epochs 4 --weight_decay 1e-5 --batch_size 1 --max_train_samples $max_samples > log/$dataset/get_baseline_rewards_fine_tune_$baseline-$model.log
 
     echo "Training reward model for $model_name with method $method and max_samples $max_samples"
-    CUDA_VISIBLE_DEVICES=$cuda_device python train/extract_train.py --dataset $dataset --model_name $model_name --max_samples $max_samples --methods $method --output_model_file model/$dataset/reward_model_$method-$model-${max_samples}.pt --reward_batch_size $batch_size --memory_efficient > log/$dataset/train_$method-$model-${max_samples}.log
+    CUDA_VISIBLE_DEVICES=$cuda_device python train/extract_train.py --dataset $dataset --model_name $model_name --max_samples $max_samples --methods $method --save_last --output_model_file model/$dataset/reward_model_$method-$model-${max_samples}.pt --reward_batch_size $batch_size --memory_efficient > log/$dataset/train_$method-$model-${max_samples}.log
 
     echo "Getting rewards for $model_name with method $method and max_samples $max_samples"
     CUDA_VISIBLE_DEVICES=$cuda_device python eval/get_rewards.py --model_name $model_name --dataset $dataset --reward_model_load model/$dataset/reward_model_$method-$model-${max_samples}.pt --output_file data/$dataset/extracted_rewards_$method-$model-${max_samples}.json > log/$dataset/get_rewards_$method-$model-${max_samples}.log
@@ -78,10 +78,10 @@ for model in "llama3-3b" "llama3-8b" "ministral-8b"; do
     echo "Evaluating rewards"
     for baseline in "Eurus" "Skywork" "Ultra" "Starling" "Deepseek" "Shepherd"; do
       baseline_name=${baseline_name_map[${baseline}]}
-      CUDA_VISIBLE_DEVICES=$cuda_device python eval/bon_eval.py --dataset_file data/$dataset/extracted_rewards_baseline_$baseline-$model.jsonl --reward_file data/$dataset/extracted_rewards_$method-$model-${max_samples}.json --k_vals 1 2 4 8 16 32 64 --output_file eval_results/$dataset/bon_eval_$baseline-$method-$model-${max_samples}.json > log/$dataset/bon_eval_$baseline-$method-$model-${max_samples}.log
+      CUDA_VISIBLE_DEVICES=$cuda_device python eval/bon_eval.py --expected_prompts 500 --dataset_file data/$dataset/extracted_rewards_baseline_$baseline-$model.jsonl --reward_file data/$dataset/extracted_rewards_$method-$model-${max_samples}.json --k_vals 1 2 4 8 16 32 64 --output_file eval_results/$dataset/bon_eval_$baseline-$method-$model-${max_samples}.json > log/$dataset/bon_eval_$baseline-$method-$model-${max_samples}.log
     done
     for baseline in "Eurus"; do
-      CUDA_VISIBLE_DEVICES=$cuda_device python eval/bon_eval.py --dataset_file data/$dataset/extracted_rewards_fine_tune_$baseline-$model.jsonl --reward_file data/$dataset/extracted_rewards_$method-$model-${max_samples}.json --k_vals 1 2 4 8 16 32 64 --output_file eval_results/$dataset/bon_eval_fine_tune_$baseline-$method-$model-${max_samples}.json > log/$dataset/bon_eval_fine_tune_$baseline-$method-$model-${max_samples}.log
+      CUDA_VISIBLE_DEVICES=$cuda_device python eval/bon_eval.py --expected_prompts 500 --dataset_file data/$dataset/extracted_rewards_fine_tune_$baseline-$model.jsonl --reward_file data/$dataset/extracted_rewards_$method-$model-${max_samples}.json --k_vals 1 2 4 8 16 32 64 --output_file eval_results/$dataset/bon_eval_fine_tune_$baseline-$method-$model-${max_samples}.json > log/$dataset/bon_eval_fine_tune_$baseline-$method-$model-${max_samples}.log
     done
 
 done

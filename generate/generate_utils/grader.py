@@ -134,6 +134,41 @@ def handle_base(x) -> str:
     return x
 
 
+import ast
+import operator
+
+
+_SAFE_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _safe_eval_arithmetic(expr: str):
+    node = ast.parse(expr, mode="eval").body
+
+    def _eval(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return float(n.value)
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _SAFE_UNARYOPS:
+            return _SAFE_UNARYOPS[type(n.op)](_eval(n.operand))
+        if isinstance(n, ast.BinOp) and type(n.op) in _SAFE_BINOPS:
+            left, right = _eval(n.left), _eval(n.right)
+            if isinstance(n.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Exponent too large")
+            return _SAFE_BINOPS[type(n.op)](left, right)
+        raise ValueError("Unsupported expression")
+
+    return _eval(node)
+
+
 def handle_pi(string, pi):
 
     if isinstance(string, str) and "\pi" in string:
@@ -153,10 +188,9 @@ def handle_pi(string, pi):
             # Find the next occurrence of "\pi"
             idx = string.find("\pi", idx + 1)
 
-        # Evaluate the expression using eval() function
         try:
-            string = eval(string)
-        except:
+            string = _safe_eval_arithmetic(string)
+        except Exception:
             pass
             
     return string
@@ -175,6 +209,8 @@ def math_equal(
     2. symbolic equal: both can convert to sympy expression and are equal
     """
 
+    pred_has_pct = isinstance(prediction, str) and "%" in prediction
+    ref_has_pct = isinstance(reference, str) and "%" in reference
     prediction = normalize(prediction, pi)
     reference = normalize(reference, pi)
 
@@ -192,9 +228,9 @@ def math_equal(
         if is_digit(prediction)[0] and is_digit(reference)[0]:
             prediction = is_digit(prediction)[1]
             reference = is_digit(reference)[1]
-            # number questions
-            if include_percentage:
-                gt_result = [reference / 100, reference, reference * 100]
+            # Apply directional 100x scaling only when exactly one side carries '%'.
+            if include_percentage and (pred_has_pct ^ ref_has_pct):
+                gt_result = [reference * 100] if pred_has_pct else [reference / 100]
             else:
                 gt_result = [reference]
             for item in gt_result:
@@ -223,9 +259,13 @@ def math_equal(
     ):
         pred_str = pred_str.strip("[]()")
         ref_str = ref_str.strip("[]()")
-    for s in ["{", "}", "(", ")"]:
+    for s in ["{", "}"]:
         ref_str = ref_str.replace(s, "")
         pred_str = pred_str.replace(s, "")
+    if not any(op in pred_str or op in ref_str for op in ("+", "-", "*", "/", "^")):
+        for s in ["(", ")"]:
+            ref_str = ref_str.replace(s, "")
+            pred_str = pred_str.replace(s, "")
     if pred_str == ref_str:
         return True
 
@@ -293,10 +333,9 @@ def math_equal(
         except Exception:
             pass
     elif "\begin{pmatrix}" in reference and prediction.startswith("[") and prediction.endswith("]"):
-        if isinstance(eval(prediction), list):
-            try:
-                pred_matrix = eval(prediction)
-                # ref_matrix_items = reference.split()[1:-1:2]
+        try:
+            pred_matrix = ast.literal_eval(prediction)
+            if isinstance(pred_matrix, list):
                 ref_matrix_items = reference.lstrip("\\begin{pmatrix}").lstrip("\begin{pmatrix}").rstrip("\\end{pmatrix}").rstrip("\end{pmatrix}")
                 ref_matrix_items = ref_matrix_items.split("\\")
                 ref_matrix_items = [row.split("&") if "&" in row else row for row in ref_matrix_items]
@@ -308,8 +347,8 @@ def math_equal(
                         ]
                     ):
                         return True
-            except Exception:
-                pass
+        except Exception:
+            pass
 
     return symbolic_equal(prediction, reference, tolerance, timeout)
 

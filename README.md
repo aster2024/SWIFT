@@ -8,72 +8,39 @@ Mining Intrinsic Rewards from LLM Hidden States for Efficient Best-of-N Sampling
 
 - Status: **Accepted to KDD 2026 (Research Track)**
 - Paper: [https://arxiv.org/abs/2505.12225](https://arxiv.org/abs/2505.12225)
+- Project website: [https://aster2024.github.io/swift-website/](https://aster2024.github.io/swift-website/)
 - Slides (promo): [Google Slides](https://docs.google.com/presentation/d/1MtUwGVC2xGDMu0b1TuJAujmfjxFn_TGt/edit?usp=sharing&ouid=101998927371723280988&rtpof=true&sd=true)
 
 https://github.com/user-attachments/assets/f4121674-de22-4dc7-b84d-1faab6f0e5a6
 
-SWIFT learns a reward function directly from a task-performing LLM’s **intrinsic signals** (hidden states or logits), enabling efficient Best-of-$N$ selection without a massive text-based reward model.
+SWIFT scores a candidate answer from the task model's token representations. A linear layer maps each token to a reward and a gate, and the gate-weighted average of the token rewards gives the answer score. Best-of-$N$ selection then picks the highest-scoring answer among the first $N$ candidates.
 
 ![SWIFT vs Traditional RM](Figures/overall_illustration.png)
 
-## Abstract
+## MATH results
 
-Best-of-N sampling is a powerful method for improving Large Language Model (LLM) performance, but it is often limited by its dependence on massive, text-based reward models. These models are not only computationally expensive but also data-hungry, requiring extensive labeled datasets for training. This creates a significant data challenge, as they overlook a rich, readily available data source: the LLM's own internal hidden states. To address this data and efficiency gap, we introduce SWIFT (Simple Weighted Intrinsic Feedback Technique), a novel and lightweight method that learns a reward function directly from the rich information embedded in LLM hidden states. Operating at the token embedding level, SWIFT employs simple linear layers to effectively distinguish between preferred and dispreferred generations, eliminating the need for computationally intensive text-based modeling. Extensive experiments on standard benchmarks show that SWIFT outperforms existing baselines (12.7\% higher accuracy than EurusRM-7B on MATH dataset) while using less than 0.005\% of their parameters. Its robust scalability, compatibility with certain closed-source models via logit access, and ability to combine with traditional reward models for additional performance highlight SWIFT's practical value and contribution to more efficient data-driven LLM post-training.
+Accuracy (%) from [Table 1](https://arxiv.org/pdf/2505.12225v3#page=5). **Mean @64** averages the three models at 64 candidates. The last column averages all nine combinations of model and candidate count ($N = 4, 16, 64$).
 
-## Why SWIFT (motivation)
+| Reward model | Llama-3.2-3B @64 | Llama-3.1-8B @64 | Ministral-8B @64 | Mean @64 | Mean over 3 models × 3 budgets (4, 16, 64) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Eurus-7B | 46.8 | 52.2 | 55.0 | 51.3 | 51.0 |
+| Skywork-Llama3.1-8B | 48.8 | 53.4 | 61.6 | 54.6 | 52.9 |
+| Starling-7B | 39.8 | 49.0 | 47.0 | 45.3 | 46.7 |
+| Ultra-13B | 44.4 | 50.4 | 54.0 | 49.6 | 50.1 |
+| RLHFlow-8B-Deepseek | 47.6 | 49.8 | 57.8 | 51.7 | 51.1 |
+| Math-Shepherd-7B | 43.6 | 49.0 | 54.8 | 49.1 | 49.8 |
+| Fine-tuned Eurus-7B | 46.6 | 50.2 | 57.2 | 51.3 | 51.1 |
+| SWIFT | 53.6 | 62.6 | 62.8 | 59.7 | 57.5 |
 
-Best-of-$N$ sampling relies on a reward model (RM) to pick the best response from a set of candidates. Conventional RMs are often:
-
-- Massive: frequently a fine-tuned LLM with billions of parameters.
-- Costly: both training and inference are heavy in GPU time/memory.
-- Data-hungry: they depend on large-scale preference data.
-
-SWIFT bypasses these issues by mining intrinsic signals from the task LLM itself, rather than modeling reward from the final text.
-
-## Method overview
-
-At a high level:
-
-1. For each generated token, extract hidden states from selected transformer layers (or use final logits in `--logits_mode`).
-2. Feed token features into a lightweight linear reward model with an optional gating mechanism.
-3. Aggregate token-level scores into a single reward for each candidate response, then select the best candidate in Best-of-$N$.
-
-## Key features
-
-- Extreme efficiency: orders of magnitude smaller than LLM-based RMs.
-- Strong performance: competitive or better Best-of-$N$ accuracy on standard benchmarks.
-- Data efficiency: works well even with a few thousand training samples.
-- Flexible signals: supports hidden states (open models) and logits-only training/eval (restricted/closed settings).
-
-## Headline results (example: MATH Best-of-$N$ @64)
-
-| Reward Model        | Llama-3.2-3B | Llama-3.1-8B | Ministral-8B | Avg. |
-| ------------------- | ------------ | ------------ | ------------ | ---- |
-| Eurus-7B            | 46.8         | 52.2         | 55.0         | 51.0 |
-| Skywork-Llama3.1-8B | 48.8         | 53.4         | 61.6         | 52.9 |
-| Starling-7B         | 39.8         | 49.0         | 47.0         | 46.7 |
-| Ultra-13B           | 44.4         | 50.4         | 54.0         | 50.1 |
-| RLHFlow-8B-Deepseek | 47.6         | 49.8         | 57.8         | 51.1 |
-| Math-Shepherd-7B    | 43.6         | 49.0         | 54.8         | 49.8 |
-| SWIFT (ours)        | 53.6         | 62.6         | 62.8         | 57.5 |
-
-![Efficiency Comparison](Figures/efficiency.png)
+Across all nine settings, SWIFT averages 57.5%, ahead of Skywork by 4.6 percentage points and Eurus by 6.5 points. Relative to the Eurus mean of 51.0%, the gain is 12.7%.
 
 ## Repository layout
 
 - `generate/`: generate candidate rollouts (reasoning paths) from task-performing LMs
-- `preprocess/`: download / preprocess datasets (we only ship MATH in-repo to keep size small)
+- `preprocess/`: download and prepare datasets
 - `train/`: train SWIFT reward models from intrinsic features
 - `eval/`: score candidates with SWIFT / baselines and run Best-of-$N$ evaluation
-- `script/train_and_eval.sh`: end-to-end reproduction script
-
-## Where to start
-
-If you are new to this codebase, these three entry points cover the full pipeline:
-
-- `script/train_and_eval.sh`: end-to-end reproduction (generate rollouts → baselines → train SWIFT → score → Best-of-$N$ eval).
-- `train/extract_train.py`: trains the SWIFT reward model from intrinsic features; supports `--memory_efficient`, `--layers`, and `--logits_mode`.
-- `eval/get_rewards.py`: loads a trained SWIFT checkpoint and computes per-candidate rewards for downstream Best-of-$N$ evaluation.
+- `script/train_and_eval.sh`: MATH experiment script
 
 ## Setup
 
@@ -83,46 +50,44 @@ If you are new to this codebase, these three entry points cover the full pipelin
 pip install -r requirements.txt
 ```
 
-Notes:
-
-- Some dependencies (e.g., `flash_attn`, `vllm`, CUDA-related libs) may require a matching CUDA toolchain and a compatible PyTorch build.
-- The main pipeline assumes GPU availability.
+The model pipeline requires a GPU with compatible builds of PyTorch, CUDA, FlashAttention and vLLM. The [offline tests](REPRODUCIBILITY.md#offline-tests) run on CPU.
 
 ### 2) Prepare datasets
 
 - **MATH** is already provided under `data/`.
 - For other datasets, use the scripts in `preprocess/` (e.g., `preprocess/process_gsm8k.py`, `preprocess/process_hellaswag.py`, ...).
 
-## Quickstart (reproduce main results)
+## Run the MATH experiments
 
-The simplest way is to run the provided end-to-end script:
+Use a fresh checkout with access to the model weights. The script writes checkpoints, rollouts and scores to fixed paths.
 
 ```bash
 bash script/train_and_eval.sh
 ```
 
-This script will:
+The script generates training and test candidates, runs the reward model baselines, trains SWIFT and scores the candidates. It writes Best-of-$N$ results to `eval_results/`.
 
-1. Generate training/test rollouts for multiple task LMs.
-2. Score rollouts with several open-source reward-model baselines.
-3. Train SWIFT.
-4. Score rollouts with SWIFT.
-5. Compute Best-of-$N$ accuracy curves under `eval_results/`.
+## Single-model example
 
-## Step-by-step pipeline
-
-Below is the minimal structure of the workflow. See `script/train_and_eval.sh` for a complete set of models/baselines and logging.
+The commands below run Llama-3.1-8B-Instruct on MATH. See [training and evaluation](REPRODUCIBILITY.md) for data splits, checkpoint selection and timing.
 
 ### A) Generate candidate rollouts
 
-Example for MATH:
+Run the commands from the project root.
 
 ```bash
+mkdir -p data/math model/math eval_results/math
 python generate/generate_math.py \
   --model_name meta-llama/Llama-3.1-8B-Instruct \
   --split train \
   --batch_size 16 \
   --output_file data/math/train_math_Llama-3.1-8B-Instruct.json
+
+python generate/generate_math.py \
+  --model_name meta-llama/Llama-3.1-8B-Instruct \
+  --split test \
+  --batch_size 16 \
+  --output_file data/math/test_math_Llama-3.1-8B-Instruct.json
 ```
 
 ### B) Train SWIFT
@@ -135,7 +100,7 @@ python train/extract_train.py \
   --methods ce \
   --output_model_file model/math/reward_model_ce-llama3-8b-6000.pt \
   --reward_batch_size 16 \
-  --memory_efficient
+  --memory_efficient --save_last
 ```
 
 ### C) Score rollouts with SWIFT
@@ -149,56 +114,30 @@ python eval/get_rewards.py \
   --output_file data/math/extracted_rewards_ce-llama3-8b-6000.json
 ```
 
-### D) Best-of-$N$ evaluation
+### D) Best-of-$N$ evaluation with SWIFT alone
 
 ```bash
 python eval/bon_eval.py \
-  --dataset_file data/math/extracted_rewards_baseline_Eurus-llama3-8b.jsonl \
+  --no_aggregate --expected_prompts 500 \
+  --dataset_file data/math/test_math_Llama-3.1-8B-Instruct.json \
   --reward_file data/math/extracted_rewards_ce-llama3-8b-6000.json \
   --k_vals 1 2 4 8 16 32 64 \
-  --output_file eval_results/math/bon_eval_Eurus-ce-llama3-8b-6000.json
+  --output_file eval_results/math/bon_eval_ce-llama3-8b-6000.json
 ```
 
 ## Key options
 
-SWIFT is intentionally simple, but the code exposes several knobs that are useful for ablations and practical usage:
-
 - `--memory_efficient` (training): reduce peak memory by extracting intrinsic features **on-the-fly** per batch.
 - `--layers` (training & scoring): select a subset of hidden layers to extract.
-- `--logits_mode` (training & scoring): use final output logits instead of hidden states (useful when hidden states are inaccessible).
-- `--apply_norm`: apply normalization to hidden states/logits before reward computation.
+- `--logits_mode` (training & scoring): use the local model’s full vocabulary logits.
+- `--apply_norm`: apply normalization in the hidden-state extraction path.
 - `--disable_gate`: disable the token-level gating mechanism.
 
-## Implementation notes (important for reproducibility)
+## Memory-efficient feature extraction
 
-### Memory-efficient feature extraction
-
-During SWIFT reward model training, enabling `--memory_efficient` avoids caching all hidden states for all candidates in RAM.
-Instead, the dataloader collate function dynamically feeds each candidate’s **original prompt** and its **reasoning steps** back into the task LLM to extract the intrinsic features (hidden states or logits) for that batch.
-
-This choice favors research simplicity and avoids memory blow-ups, but it can be slower.
-
-**Engineering note:** a potentially better production implementation is to **precompute** and **store** candidate features (or hidden states) on disk (e.g., memory-mapped tensors / chunked files) and load them lazily during training.
-
-### Using only a subset of layers
-
-We provide `--layers` to train/score SWIFT with only selected transformer layers.
-In our experiments, using only a small set (e.g., the **last 4 layers**) can already yield strong performance, while further reducing compute and feature dimensionality.
-
-Example:
-
-```bash
-python train/extract_train.py ... --layers 28 29 30 31
-python eval/get_rewards.py ... --layers 28 29 30 31
-```
-
-## Results
-
-![Efficiency Comparison](Figures/efficiency.png)
+With `--memory_efficient`, the training loader replays each batch of prompts and reasoning steps through the task model to extract hidden states or logits. Use the same layer and feature settings for scoring. The scoring script reports two timings, one for the reward head alone and one including task-model replay.
 
 ## Citation
-
-If you find SWIFT useful, please cite:
 
 ```bibtex
 @misc{guo2025mining,

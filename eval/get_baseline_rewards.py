@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification, AutoModelForCausalLM, LlamaModel, LlamaConfig, PreTrainedModel, LlamaTokenizer
+import math
 import time
 import os
 import argparse
 from tqdm import tqdm
 import sys
 from typing import Optional, List
-import time
 from huggingface_hub import snapshot_download
 import json
 import torch
@@ -55,20 +55,20 @@ class LlamaRewardModel(PreTrainedModel):
 
 
 class GPTRewardModel(nn.Module):
-    def __init__(self, model_path):
+    def __init__(self, model_path, torch_dtype=torch.bfloat16):
         super().__init__()
-        model = AutoModelForCausalLM.from_pretrained(model_path)
+        model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch_dtype)
         self.config = model.config
         self.config.n_embd = self.config.hidden_size if hasattr(self.config, "hidden_size") else self.config.n_embd
-        self.model = model
+        # Keep only the transformer backbone to avoid duplicate module registration in FLOPs profilers.
         self.transformer = model.model
-        self.v_head = nn.Linear(self.config.n_embd, 1, bias=False)
+        self.v_head = nn.Linear(self.config.n_embd, 1, bias=False, dtype=torch_dtype)
         self.tokenizer = AutoTokenizer.from_pretrained(model_path)
         self.tokenizer.pad_token = self.tokenizer.unk_token
-        self.PAD_ID = self.tokenizer(self.tokenizer.pad_token)["input_ids"][0]
+        self.PAD_ID = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else self.tokenizer.encode(self.tokenizer.pad_token, add_special_tokens=False)[-1]
 
     def get_device(self):
-        return self.model.device
+        return next(self.transformer.parameters()).device
 
     def forward(
         self,
@@ -92,9 +92,13 @@ class GPTRewardModel(nn.Module):
         scores = []
         rewards = self.v_head(hidden_states).squeeze(-1)
         for i in range(bs):
-            c_inds = (input_ids[i] == self.PAD_ID).nonzero()
-            c_ind = c_inds[0].item() if len(c_inds) > 0 else input_ids.shape[1]
-            scores.append(rewards[i, c_ind - 1])
+            if attention_mask is not None:
+                active = attention_mask[i].nonzero(as_tuple=True)[0]
+                last_idx = int(active[-1].item()) if active.numel() > 0 else input_ids.shape[1] - 1
+            else:
+                c_inds = (input_ids[i] == self.PAD_ID).nonzero(as_tuple=True)[0]
+                last_idx = int(c_inds[0].item()) - 1 if c_inds.numel() > 0 else input_ids.shape[1] - 1
+            scores.append(rewards[i, max(last_idx, 0)])
         return scores
 
 
@@ -125,11 +129,27 @@ def parse_args():
     parser.add_argument("--model_type", type=str,
                         choices=["Eurus", "Skywork", "Ultra", "Starling", "Deepseek", "Shepherd"], required=True,
                         help="Model type (for formatting answer).")
+    parser.add_argument("--shepherd_mode", type=str,
+                        choices=["prm_min", "prm_prod", "orm"], default="prm_min",
+                        help="Scoring mode for Math-Shepherd: step-level PRM (prm_min/prm_prod) or end-of-response ORM (orm).")
 
     return parser.parse_args()
 
 
-def compute_reward(sample, model, tokenizer, instruction, device, model_type):
+def _find_marker_end_positions(token_ids, marker, start_index=0):
+    m = len(marker)
+    positions = []
+    i = max(start_index, 0)
+    while i <= len(token_ids) - m:
+        if token_ids[i:i + m] == marker:
+            positions.append(i + m - 1)
+            i += m
+        else:
+            i += 1
+    return positions
+
+
+def compute_reward(sample, model, tokenizer, instruction, device, model_type, shepherd_mode="orm"):
     """
     Computes the reward score for a given sample.
     """
@@ -144,9 +164,7 @@ def compute_reward(sample, model, tokenizer, instruction, device, model_type):
         inputs = tokenizer(input_text, return_tensors="pt")
         inputs = {k: v.to(device) for k, v in inputs.items()}
     elif model_type == "Ultra":
-        input_text = f"""Human: {prompt}
-
-        Assistant: {response}"""
+        input_text = f"Human: {prompt}\n\nAssistant: {response}"
         inputs = tokenizer(input_text, return_tensors="pt")
         inputs = {k: v.to(device) for k, v in inputs.items()}
     elif model_type == "Starling":
@@ -154,10 +172,52 @@ def compute_reward(sample, model, tokenizer, instruction, device, model_type):
         inputs = tokenizer(input_text, return_tensors="pt")
         inputs = {k: v.to(device) for k, v in inputs.items()}
     elif model_type == "Deepseek":
-        conversation = [{"content": prompt + " " + response, "role": "user"}, {"content": "+", "role": "assistant"}]
-        input_ids = tokenizer.apply_chat_template(conversation, return_tensors="pt").to(device)
+        variants = []
+        for sign in ("+", "-"):
+            conversation = [{"content": prompt + " " + response, "role": "user"},
+                            {"content": sign, "role": "assistant"}]
+            ids = tokenizer.apply_chat_template(conversation, return_tensors="pt")
+            if hasattr(ids, "input_ids"):
+                ids = ids.input_ids
+            variants.append(ids)
+        plus, minus = variants
+        if plus.ndim != 2 or plus.size(0) != 1 or plus.shape != minus.shape:
+            raise ValueError("Reward completions must have the same token shape")
+        changed = (plus[0] != minus[0]).nonzero(as_tuple=True)[0]
+        if changed.numel() != 1 or changed.item() < 1:
+            raise ValueError("Expected one distinct reward token following a shared prefix")
+        position = int(changed.item())
+        candidate_tokens = [int(ids[0, position]) for ids in variants]
+        for token, sign in zip(candidate_tokens, ("+", "-")):
+            if tokenizer.decode([token], skip_special_tokens=False).strip() != sign:
+                raise ValueError("Unexpected sign in rendered reward template")
+        input_ids = plus.to(device)
     elif model_type == "Shepherd":
-        input_ids = torch.tensor([tokenizer.encode(f"{prompt} {response} ки")], device=device)
+        candidate_tokens = tokenizer.encode("+ -", add_special_tokens=False)
+        if len(candidate_tokens) != 2 or len(set(candidate_tokens)) != 2:
+            raise ValueError("Expected two distinct Shepherd score IDs")
+        for token, sign in zip(candidate_tokens, ("+", "-")):
+            if tokenizer.decode([token], skip_special_tokens=False).strip() != sign:
+                raise ValueError("Unexpected Shepherd score token")
+        marker = tokenizer.encode("ки", add_special_tokens=False)
+        if not marker:
+            raise ValueError("Empty Shepherd marker")
+        steps = sample.get("steps")
+        use_prm = shepherd_mode in ("prm_min", "prm_prod") and isinstance(steps, list) and len(steps) > 0
+        if use_prm:
+            step_text = "\n".join(f"{s.strip()} ки" for s in steps if isinstance(s, str) and s.strip())
+            prompt_ids = tokenizer.encode(prompt)
+            encoded = tokenizer.encode(f"{prompt} {step_text}")
+            input_ids = torch.tensor([encoded], device=device)
+            marker_positions = _find_marker_end_positions(encoded, marker, start_index=len(prompt_ids))
+            if not marker_positions:
+                raise ValueError("Shepherd step markers missing or split incorrectly")
+        else:
+            encoded = tokenizer.encode(f"{prompt} {response} ки")
+            input_ids = torch.tensor([encoded], device=device)
+            if input_ids[0, -len(marker):].tolist() != marker:
+                raise ValueError("Shepherd final marker missing or split incorrectly")
+            marker_positions = None
     else:
         raise ValueError(f"Unknown model type: {model_type}")
 
@@ -170,12 +230,21 @@ def compute_reward(sample, model, tokenizer, instruction, device, model_type):
         elif model_type == "Starling":
             score_value = model(**inputs)[0].item()
         elif model_type == "Deepseek":
-            logits = model(input_ids).logits[:, -3, candidate_tokens]  # simple version for llama3.1-instruct, the +/- is predicted by the '-3' position
+            # A causal LM predicts a token from the preceding position.
+            logits = model(input_ids).logits[:, position - 1, candidate_tokens]
             score_value = logits.softmax(dim=-1)[:, 0].item()  # 0 means the prob of + (1 mean -)
         elif model_type == "Shepherd":
             logits = model(input_ids).logits[:, :, candidate_tokens]
             scores = logits.softmax(dim=-1)[:, :, 0]
-            score_value = scores[input_ids == final_tag_id].item()
+            if marker_positions is not None:
+                step_scores = [scores[0, pos].item() for pos in marker_positions]
+                if shepherd_mode == "prm_prod":
+                    score_value = math.prod(step_scores)
+                else:
+                    score_value = min(step_scores)
+            else:
+                # An answer may contain additional markers. Only score the appended one.
+                score_value = scores[0, -1].item()
         else:
             raise ValueError(f"Unknown model type: {model_type}")
 
@@ -191,8 +260,15 @@ def process_samples(args, model, tokenizer, samples, instruction, device):
     updated_samples = []
 
     for sample in tqdm(samples, desc="Processing samples"):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         start_time = time.perf_counter()
-        score = compute_reward(sample, model, tokenizer, instruction, device, args.model_type)
+        score = compute_reward(
+            sample, model, tokenizer, instruction, device, args.model_type,
+            shepherd_mode=getattr(args, "shepherd_mode", "orm"),
+        )
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         total_time += time.perf_counter() - start_time
 
         sample["score"] = score
@@ -201,7 +277,7 @@ def process_samples(args, model, tokenizer, samples, instruction, device):
         if args.max_samples is not None and len(updated_samples) >= args.max_samples:
             break
 
-    print(f"Total time taken: {total_time:.4f} seconds")
+    print(f"Baseline scoring from text (excluding load and generation): {total_time:.4f} seconds")
     return updated_samples
 
 
@@ -239,17 +315,22 @@ def main():
         tokenizer = LlamaTokenizer.from_pretrained(args.reward_name_or_path)
         model = LlamaRewardModel.from_pretrained(args.reward_name_or_path, torch_dtype=torch.bfloat16)
     elif args.model_type == "Starling":
-        model = GPTRewardModel("meta-llama/Llama-2-7b-chat-hf")
+        model = GPTRewardModel("meta-llama/Llama-2-7b-chat-hf", torch_dtype=torch.bfloat16)
         tokenizer = model.tokenizer
         tokenizer.truncation_side = "left"
 
         directory = snapshot_download(args.reward_name_or_path)
+        checkpoint = None
         for fpath in os.listdir(directory):
             if fpath.endswith(".pt") or fpath.endswith("model.bin"):
                 checkpoint = os.path.join(directory, fpath)
                 break
+        if checkpoint is None:
+            raise FileNotFoundError(f"No checkpoint found in {directory}")
 
-        model.load_state_dict(torch.load(checkpoint), strict=False)
+        state = torch.load(checkpoint, map_location="cpu")
+        load_res = model.load_state_dict(state, strict=False)
+        print(f"Starling load_state_dict: missing={len(load_res.missing_keys)}, unexpected={len(load_res.unexpected_keys)}")
         model.eval().requires_grad_(False)
     elif args.model_type in ["Deepseek", "Shepherd"]:
         tokenizer = AutoTokenizer.from_pretrained(args.reward_name_or_path)
@@ -263,7 +344,8 @@ def main():
     num_params = sum(p.numel() for p in model.parameters())
     print(f"Reward model parameter count: {num_params}")
 
-    model.to(device)
+    if args.model_type not in ("Deepseek", "Shepherd"):
+        model.to(device)
     model.eval()
 
     updated_samples = process_samples(args, model, tokenizer, samples, instruction, device)

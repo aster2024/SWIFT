@@ -5,11 +5,9 @@ import sys
 import os
 import json
 import math
-from vllm import LLM, SamplingParams
 import torch
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
-from generate.generate_utils import *
 from utils import set_seed
 
 
@@ -73,21 +71,23 @@ def evaluate_coinflip(response: str, reference: str):
     """
     Evaluate the CoinFlip response.
 
-    First, search for a final answer inside \\boxed{...} (e.g., \\boxed{Yes} or \\boxed{No}).
-    If not found, fall back to searching for a plain Yes/No near the end of the response.
+    First, extract the last final answer inside \\boxed{...} (supporting optional
+    \\text{...}/\\textbf{...}/\\mathrm{...} and markdown bold/italic wrappers).
+    If not found, fall back to searching for a whole-word Yes/No near the end.
     Compare the extracted answer against the reference answer.
 
     Returns:
         A tuple (ignored, is_correct, extracted_answer)
     """
-    # Try to extract the answer from \\boxed{...}
-    pattern_boxed = re.compile(r'\\boxed\s*\{\s*(Yes|No)\s*\}', re.IGNORECASE)
-    match_boxed = pattern_boxed.search(response)
-    if match_boxed:
-        extracted_output = match_boxed.group(1).capitalize()
+    pattern_boxed = re.compile(
+        r'\\boxed\s*\{\s*(?:\\(?:text|textbf|mathrm)\s*\{\s*)?\*?\*?(Yes|No)\*?\*?(?:\s*\})?\s*\}',
+        re.IGNORECASE,
+    )
+    matches_boxed = pattern_boxed.findall(response)
+    if matches_boxed:
+        extracted_output = matches_boxed[-1].capitalize()
     else:
-        # Fallback: search for Yes or No near the end of the response.
-        match = re.search(r"(\*+Yes\*+|\*+No\*+|Yes|No)[\s\.\!\?\,]*$", response, re.IGNORECASE)
+        match = re.search(r'(?<!\w)\*{0,2}(Yes|No)\*{0,2}(?!\w)[\s\.\!\?\,]*$', response, re.IGNORECASE)
         if match:
             extracted_output = match.group(1).capitalize()
         else:
@@ -98,6 +98,7 @@ def evaluate_coinflip(response: str, reference: str):
 
 @torch.no_grad()
 def main(args):
+    from vllm import LLM, SamplingParams
     if args.input_file is None:
         args.input_file = f"data/coinflip/{args.split}_coinflip.jsonl"
 

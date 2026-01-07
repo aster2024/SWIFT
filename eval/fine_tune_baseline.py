@@ -23,24 +23,17 @@ from utils import *
 class PairwiseRewardTrainDataset(Dataset):
     """
     Dataset for training a reward model with pairwise preference data.
-    This is modified to align with the training approach from the Eurus paper.
-
-    Reads each JSONL line where the sample contains:
-        "prompt", "completions", "correctness"
-
-    For each prompt, it identifies correct (chosen) and incorrect (rejected) completions.
-    It then creates pairs by matching each correct completion with a randomly selected
-    incorrect completion.
+    Reads records containing "prompt", "completions", and "correctness".
     """
 
-    def __init__(self, file_path, tokenizer, max_length=2048, instruction="", max_train_samples=None):
+    def __init__(self, file_path, tokenizer, max_length=2048, instruction="", max_train_samples=None,
+                 pair_mode="one_per_problem", records=None):
         self.samples = []
         self.tokenizer = tokenizer
         self.max_length = max_length
 
-        data = load_data(file_path)
+        data = records if records is not None else load_data(file_path)
 
-        # Process data to create pairwise samples
         num_processed_samples = 0
         for sample in data:
             if max_train_samples and num_processed_samples >= max_train_samples:
@@ -49,21 +42,25 @@ class PairwiseRewardTrainDataset(Dataset):
             prompt = sample.get("prompt", "")
             completions = sample.get("completions", [])
             correctness_list = sample.get("correctness", [])
+            if len(completions) != len(correctness_list):
+                raise ValueError(
+                    f"Completion count ({len(completions)}) != correctness count ({len(correctness_list)})"
+                )
 
-            # Separate completions into correct (chosen) and incorrect (rejected) lists
             correct_completions = [comp for comp, corr in zip(completions, correctness_list) if corr]
             incorrect_completions = [comp for comp, corr in zip(completions, correctness_list) if not corr]
 
-            # If there are both correct and incorrect completions, create pairs
             if correct_completions and incorrect_completions:
-                for chosen_comp in correct_completions:
-                    # Pair each chosen completion with a randomly selected rejected completion
+                if pair_mode == "one_per_problem":
+                    chosen_list = [random.choice(correct_completions)]
+                elif pair_mode == "all_positive":
+                    chosen_list = correct_completions
+                else:
+                    raise ValueError(f"Unknown pair_mode: {pair_mode}")
+                for chosen_comp in chosen_list:
                     rejected_comp = random.choice(incorrect_completions)
-
-                    # Format the input text for both chosen and rejected responses
                     chosen_text = f"[INST] {instruction + prompt} [/INST] {chosen_comp}"
                     rejected_text = f"[INST] {instruction + prompt} [/INST] {rejected_comp}"
-
                     self.samples.append({"chosen_text": chosen_text, "rejected_text": rejected_text})
 
             num_processed_samples += 1
@@ -176,6 +173,38 @@ def eval_collate_fn(batch):
     return {"input_ids": input_ids_padded, "attention_mask": attention_mask_padded, "samples": samples}
 
 
+def _detect_reward_head_modules(model):
+    candidates = ("regression_head", "v_head", "score")
+    return [name for name in candidates if hasattr(model, name)]
+
+
+def _split_prompt_records(records, ratio, seed):
+    if ratio is None or ratio == 0:
+        return records, []
+    if not 0 < ratio < 1:
+        raise ValueError("train_val_split_ratio must be in [0, 1)")
+    groups = {}
+    for row, record in enumerate(records):
+        prompt = record.get("prompt", "")
+        groups.setdefault(prompt, []).append(row)
+    cut = int(len(groups) * (1 - ratio))
+    if cut == 0 or cut == len(groups):
+        raise ValueError("Need at least one distinct prompt in each split")
+    order = torch.randperm(len(groups), generator=torch.Generator().manual_seed(seed)).tolist()
+    grouped_rows = list(groups.values())
+    train_idx = [r for idx in order[:cut] for r in grouped_rows[idx]]
+    val_idx = [r for idx in order[cut:] for r in grouped_rows[idx]]
+    return [records[i] for i in train_idx], [records[i] for i in val_idx]
+
+
+def _compute_eurus_loss(chosen_rewards, rejected_rewards):
+    margins = chosen_rewards - rejected_rewards
+    loss_bt = -torch.nn.functional.logsigmoid(margins).mean()
+    loss_dr_chosen = -torch.nn.functional.logsigmoid(chosen_rewards).mean()
+    loss_dr_rejected = -torch.nn.functional.logsigmoid(-rejected_rewards).mean()
+    return loss_bt + loss_dr_chosen + loss_dr_rejected
+
+
 def train(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     set_seed(args.seed)
@@ -183,11 +212,26 @@ def train(args):
 
     tokenizer = AutoTokenizer.from_pretrained(args.reward_name_or_path)
 
-    # Use the new pairwise dataset and collate function
-    train_dataset = PairwiseRewardTrainDataset(args.train_file, tokenizer, max_length=args.max_length,
-                                               instruction=instruction, max_train_samples=args.max_train_samples)
-    train_dataloader = DataLoader(train_dataset, batch_size=max(args.batch_size//2, 1),
+    all_records = load_data(args.train_file)
+    if args.max_train_samples is not None:
+        all_records = all_records[:args.max_train_samples]
+    train_records, val_records = _split_prompt_records(all_records, args.train_val_split_ratio, args.seed)
+
+    train_dataset = PairwiseRewardTrainDataset(
+        args.train_file, tokenizer, max_length=args.max_length, instruction=instruction,
+        pair_mode=args.pair_mode, records=train_records,
+    )
+    train_dataloader = DataLoader(train_dataset, batch_size=max(args.batch_size, 1),
                                   shuffle=True, collate_fn=pairwise_train_collate_fn)
+    val_dataloader = None
+    if val_records:
+        val_dataset = PairwiseRewardTrainDataset(
+            args.train_file, tokenizer, max_length=args.max_length, instruction=instruction,
+            pair_mode=args.pair_mode, records=val_records,
+        )
+        if len(val_dataset) > 0:
+            val_dataloader = DataLoader(val_dataset, batch_size=max(args.batch_size, 1),
+                                        shuffle=False, collate_fn=pairwise_train_collate_fn)
 
     model = AutoModel.from_pretrained(
         args.reward_name_or_path,
@@ -195,10 +239,12 @@ def train(args):
         trust_remote_code=True
     )
 
+    head_modules = _detect_reward_head_modules(model)
     lora_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
         target_modules=["q_proj", "v_proj"],
+        modules_to_save=head_modules or None,
         lora_dropout=0.0,
         bias="none",
     )
@@ -206,9 +252,17 @@ def train(args):
     model = model.to(device).to(torch.bfloat16)
     model.train()
 
-    optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=args.learning_rate)
+    optimizer = optim.AdamW(
+        filter(lambda p: p.requires_grad, model.parameters()),
+        lr=args.learning_rate,
+        weight_decay=args.weight_decay,
+    )
 
-    # The loss function is now implemented directly in the training loop, so no criterion object is needed.
+    trainable_keys = {name for name, p in model.named_parameters() if p.requires_grad}
+    best_val_loss = float("inf")
+    best_state = None
+    patience = 3
+    patience_counter = 0
 
     print("Starting training with pairwise preference loss...")
     for epoch in range(args.num_epochs):
@@ -217,41 +271,57 @@ def train(args):
         for batch in progress:
             optimizer.zero_grad()
 
-            # Get chosen and rejected inputs and move to device
             chosen_input_ids = batch["chosen_input_ids"].to(device)
             chosen_attention_mask = batch["chosen_attention_mask"].to(device)
             rejected_input_ids = batch["rejected_input_ids"].to(device)
             rejected_attention_mask = batch["rejected_attention_mask"].to(device)
 
-            # Get rewards for both chosen and rejected responses
             chosen_rewards = model(input_ids=chosen_input_ids, attention_mask=chosen_attention_mask).squeeze(-1)
             rejected_rewards = model(input_ids=rejected_input_ids, attention_mask=rejected_attention_mask).squeeze(-1)
 
-            # --- Custom Loss Calculation (as per Eurus paper) ---
-            # L_ULTRAINTERACT = L_BT + L_DR
-
-            # L_BT: Bradley-Terry component to optimize relative rewards
-            # This term maximizes the margin between chosen and rejected rewards.
-            # -log(sigmoid(r_chosen - r_rejected))
-            margins = chosen_rewards - rejected_rewards
-            loss_bt = -torch.nn.functional.logsigmoid(margins).mean()
-
-            # L_DR: Direct Reward component to optimize absolute rewards
-            # This term pushes chosen rewards to be positive and rejected rewards to be negative.
-            # -log(sigmoid(r_chosen)) - log(sigmoid(-r_rejected))
-            loss_dr_chosen = -torch.nn.functional.logsigmoid(chosen_rewards).mean()
-            loss_dr_rejected = -torch.nn.functional.logsigmoid(-rejected_rewards).mean()
-
-            # The final loss is the sum of the two components
-            loss = loss_bt + loss_dr_chosen + loss_dr_rejected
-
+            loss = _compute_eurus_loss(chosen_rewards, rejected_rewards)
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
             progress.set_postfix({"Loss": f"{loss.item():.4f}"})
 
-        avg_loss = total_loss / len(train_dataloader)
+        avg_loss = total_loss / max(len(train_dataloader), 1)
         print(f"Epoch {epoch + 1} average loss: {avg_loss:.4f}")
+
+        if val_dataloader is not None:
+            model.eval()
+            val_loss_sum, val_pairs = 0.0, 0
+            with torch.no_grad():
+                for batch in val_dataloader:
+                    chosen_input_ids = batch["chosen_input_ids"].to(device)
+                    chosen_attention_mask = batch["chosen_attention_mask"].to(device)
+                    rejected_input_ids = batch["rejected_input_ids"].to(device)
+                    rejected_attention_mask = batch["rejected_attention_mask"].to(device)
+                    chosen_rewards = model(input_ids=chosen_input_ids, attention_mask=chosen_attention_mask).squeeze(-1)
+                    rejected_rewards = model(input_ids=rejected_input_ids, attention_mask=rejected_attention_mask).squeeze(-1)
+                    loss = _compute_eurus_loss(chosen_rewards, rejected_rewards)
+                    bs = chosen_input_ids.size(0)
+                    val_loss_sum += loss.item() * bs
+                    val_pairs += bs
+            avg_val = val_loss_sum / max(val_pairs, 1)
+            print(f"Epoch {epoch + 1} validation loss: {avg_val:.4f} (n={val_pairs})")
+            model.train()
+            if avg_val < best_val_loss:
+                best_val_loss = avg_val
+                patience_counter = 0
+                best_state = {
+                    k: v.detach().cpu().clone()
+                    for k, v in model.state_dict().items()
+                    if k in trainable_keys
+                }
+            else:
+                patience_counter += 1
+                if patience_counter >= patience:
+                    print(f"Early stopping triggered at epoch {epoch + 1}")
+                    break
+
+    if best_state is not None:
+        model.load_state_dict(best_state, strict=False)
 
     os.makedirs(args.output_dir, exist_ok=True)
     model.save_pretrained(args.output_dir)
@@ -316,9 +386,14 @@ def parse_args():
     parser.add_argument("--output_file", type=str,
                         help="Output JSONL file to save evaluation results (with added 'score' field).")
     parser.add_argument("--max_length", type=int, default=2048, help="Maximum token length.")
-    parser.add_argument("--num_epochs", type=int, default=2, help="Number of training epochs.")
-    parser.add_argument("--batch_size", type=int, default=1, help="Batch size for training/evaluation.")
+    parser.add_argument("--num_epochs", type=int, default=4, help="Number of training epochs.")
+    parser.add_argument("--batch_size", type=int, default=1, help="Batch size (number of pairs for training, samples for evaluation).")
     parser.add_argument("--learning_rate", type=float, default=1e-5, help="Learning rate for fine tuning.")
+    parser.add_argument("--weight_decay", type=float, default=1e-5, help="Weight decay for AdamW optimizer.")
+    parser.add_argument("--pair_mode", type=str, choices=["one_per_problem", "all_positive"], default="one_per_problem",
+                        help="Pair construction strategy per problem.")
+    parser.add_argument("--train_val_split_ratio", type=float, default=0.2,
+                        help="Fraction of prompt groups reserved for validation and early stopping (0 disables validation).")
     parser.add_argument("--lora_r", type=int, default=4, help="LoRA rank.")
     parser.add_argument("--lora_alpha", type=int, default=8, help="LoRA alpha scaling factor.")
     parser.add_argument("--max_train_samples", type=int, default=None, help="Maximum number of training samples.")

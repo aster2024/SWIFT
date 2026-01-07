@@ -83,12 +83,24 @@ def extract_boxed_content(text: str):
         start_index = match.end()  # Index right after the opening '{'
         brace_count = 1
         i = start_index
-        # Iterate over the text while counting nested braces.
+        in_quote = None
+        escaped = False
         while i < len(text) and brace_count > 0:
-            if text[i] == '{':
-                brace_count += 1
-            elif text[i] == '}':
-                brace_count -= 1
+            ch = text[i]
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == '\\':
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+            else:
+                if ch in ("'", '"'):
+                    in_quote = ch
+                elif ch == '{':
+                    brace_count += 1
+                elif ch == '}':
+                    brace_count -= 1
             i += 1
         if brace_count == 0:
             # i-1 is the position of the matching closing '}'
